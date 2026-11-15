@@ -17,28 +17,45 @@ class Sync extends \Opencart\System\Engine\Controller {
     public function category(): void {
         $this->load->language('sync/sync');
 
-
         $json = [];
-
         $category_info = $this->request->post;
-        if(!$category_info){
+        $category_id = (int)($category_info['category_id'] ?? 0);
+
+        if (!$category_info) {
             $json['code'] = 1;
             $json['error'] = $this->language->get('error_warning');
+        } elseif ($category_id <= 0) {
+            $json['code'] = 1;
+            $json['error'] = 'category_id is missing in the posted data';
         }
 
         if (!$json) {
-            $this->load->model('sync/category');
+            try {
+                $this->load->model('sync/category');
+                $this->db->query('START TRANSACTION');
 
-            if ($category_info['category_id']) {
-                $category_date = $this->model_sync_category->getCategoryByCategoryId($category_info['category_id']);
-                if($category_date){
-                    $this->model_sync_category->editCategory($category_info['category_id'],$category_info);
-                }else{
+                $category_data = $this->model_sync_category->getCategoryByCategoryId($category_id);
+
+                if ($category_data) {
+                    $this->model_sync_category->editCategory($category_id, $category_info);
+                } else {
                     $this->model_sync_category->addCategory($category_info);
                 }
+
+                $this->db->query('COMMIT');
+                $json['code'] = 0;
+                $json['success'] = $this->language->get('text_success');
+            } catch (\Throwable $e) {
+                try {
+                    $this->db->query('ROLLBACK');
+                } catch (\Throwable $rollback_error) {
+                    $this->log->write('Sync category rollback failed: ' . $rollback_error->getMessage());
+                }
+
+                $this->log->write('Sync category failed for category_id ' . $category_id . ': ' . $e->getMessage());
+                $json['code'] = 1;
+                $json['error'] = 'Category sync failed: ' . $e->getMessage();
             }
-            $json['code'] = 0;
-            $json['success'] = $this->language->get('text_success');
         }
 
         $this->response->addHeader('Content-Type: application/json');

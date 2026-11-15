@@ -104,7 +104,7 @@ class Category extends \Opencart\System\Engine\Model {
             array_push($language_list, $language['language_id']);
         }
 
-        foreach ($data['category_seo_url'] as $store_id => $language) {
+        foreach ((array)($data['category_seo_url'] ?? []) as $store_id => $language) {
             foreach ($language as $language_id => $keyword) {
                 $seo_url_info = $this->model_design_seo_url->getSeoUrlByKeyValue('path', $parent_path, $store_id, $language_id);
 
@@ -226,7 +226,7 @@ class Category extends \Opencart\System\Engine\Model {
         }
 
         // Build new category path and keywords based on parent
-        foreach ($data['category_seo_url'] as $store_id => $language) {
+        foreach ((array)($data['category_seo_url'] ?? []) as $store_id => $language) {
             foreach ($language as $language_id => $keyword) {
                 if ($path_parent && isset($keywords_parent[$store_id][$language_id])) {
                     $keyword = implode('/', [$keywords_parent[$store_id][$language_id], $keyword]);
@@ -247,18 +247,25 @@ class Category extends \Opencart\System\Engine\Model {
         $results = $this->model_design_seo_url->getSeoUrls($filter_data);
 
         foreach ($results as $result) {
+            $store_id = (int)$result['store_id'];
+            $language_id = (int)$result['language_id'];
+            $base_keyword = (string)($seo_urls[$store_id][$language_id][$path_new] ?? '');
+            $old_parent_keyword = (string)($keywords_old[$store_id][$language_id] ?? '');
+
+            if ($base_keyword === '') {
+                continue;
+            }
+
             // Replace path with new parents
             $path = implode('_', [$path_new, substr($result['value'], strlen($path_old) + 1)]);
 
-            // Replace keyword with new parents
-            $keyword = implode('/', [
-                $seo_urls[$result['store_id']][$result['language_id']][$path_new], oc_substr(
-                    $result['keyword'],
-                    oc_strlen($keywords_old[$result['store_id']][$result['language_id']]) + 1
-                )
-            ]);
+            $child_keyword = (string)$result['keyword'];
+            $child_suffix = $old_parent_keyword !== '' && str_starts_with($child_keyword, $old_parent_keyword . '/')
+                ? substr($child_keyword, strlen($old_parent_keyword) + 1)
+                : $child_keyword;
+            $keyword = $child_suffix !== '' ? $base_keyword . '/' . $child_suffix : $base_keyword;
 
-            $seo_urls[$result['store_id']][$result['language_id']][$path] = $keyword;
+            $seo_urls[$store_id][$language_id][$path] = $keyword;
 
             // Delete old childs keywords from oc_seo_url table
             $this->model_design_seo_url->deleteSeoUrlsByKeyValue('path', str_replace('_', '\_', $result['value']));
