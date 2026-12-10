@@ -10,6 +10,9 @@ namespace Opencart\Erp\Model\Cron;
 class Product extends \Opencart\System\Engine\Model {
 
     private bool $retryProductSync = false;
+    private string $syncCursorKey = 'product_delta_cursor';
+    private int $syncBatchSize = 200;
+    private int $syncMaxBatches = 20;
 
 
     /**
@@ -128,88 +131,124 @@ class Product extends \Opencart\System\Engine\Model {
         }
     }
 
-    public function pushProductList(){
-        // 整表推送，EIS 处理需要时间，别让 PHP 的执行时间限制先把它杀掉
-        @set_time_limit(0);
+    private function getSyncCursor(): array {
+        $query = $this->db->query("SELECT `value` FROM `" . DB_PREFIX . "setting` WHERE `store_id` = '0' AND `key` = '" . $this->db->escape($this->syncCursorKey) . "' LIMIT 1");
 
-        // The upstream full-catalog request can run for up to 300 seconds.
-        // Keep this session alive long enough to write the result back afterwards.
+        if (!$query->num_rows || trim((string)$query->row['value']) === '') {
+            return [date('Y-m-d H:i:s', time() - 300), 0];
+        }
+
+        $parts = explode('|', (string)$query->row['value'], 2);
+
+        return [$parts[0], isset($parts[1]) ? (int)$parts[1] : 0];
+    }
+
+    private function saveSyncCursor(string $date_modified, int $product_id): void {
+        $value = $this->db->escape($date_modified . '|' . (int)$product_id);
+        $this->db->query("REPLACE INTO `" . DB_PREFIX . "setting` SET `store_id` = '0', `code` = 'config', `key` = '" . $this->db->escape($this->syncCursorKey) . "', `value` = '" . $value . "', `serialized` = '0'");
+    }
+
+    private function getProductDeltaBatch(string $cursor_date, int $cursor_product_id): array {
+        $query = $this->db->query("SELECT p.`product_id`, p.`model`, p.`quantity`, p.`price`, p.`weight`, p.`status`, p.`date_modified`, pd.`name` FROM `" . DB_PREFIX . "product` p LEFT JOIN `" . DB_PREFIX . "product_description` pd ON (p.`product_id` = pd.`product_id` AND pd.`language_id` = '" . (int)$this->config->get('config_language_id') . "') WHERE p.`date_modified` > '" . $this->db->escape($cursor_date) . "' OR (p.`date_modified` = '" . $this->db->escape($cursor_date) . "' AND p.`product_id` > '" . (int)$cursor_product_id . "') ORDER BY p.`date_modified` ASC, p.`product_id` ASC LIMIT " . (int)$this->syncBatchSize);
+
+        return $query->rows;
+    }
+
+    private function sendProductDelta(array $payload): ?array {
+        $username = "erp_abroad";
+        $this->load->model('user/api');
+
+        $api_info = $this->model_user_api->getApiByUsername($username);
+        if (!$api_info) {
+            $this->log->write('pushProductList: api user ' . $username . ' not found or disabled');
+            return null;
+        }
+
+        $http_host = "mortch.sunny-eis.com";
+        $php_self = "/mortch_api_abroad.php";
+        $sync_key = $api_info['key'];
+        $call = "syncProductDelta";
+
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            $time = time();
+            $string = (string)$call . "\n";
+            $string .= $username . "\n";
+            $string .= (string)$http_host . "\n";
+            $string .= (!empty($php_self) ? rtrim(dirname($php_self), '/') . '/' : '/') . "\n";
+            $string .= md5(http_build_query($payload)) . "\n";
+            $string .= $time . "\n";
+            $signature = rawurlencode(base64_encode(hash_hmac('sha1', $string, $sync_key, 1)));
+            $url = "http://" . $http_host . $php_self . "?call=" . $call . "&user_name=" . $username . "&time=" . $time . "&signature=" . $signature;
+
+            $result = $this->curlRequest($url, "POST", $payload);
+            if ($result !== null) {
+                return $result;
+            }
+            if (!$this->retryProductSync) {
+                return null;
+            }
+            if ($attempt < 3) {
+                sleep($attempt * 5);
+            }
+        }
+
+        return null;
+    }
+
+    public function pushProductList() {
+        @set_time_limit(0);
         $this->db->query("SET SESSION wait_timeout = 900");
 
-        $product_list = $this->getProducts();
+        list($cursor_date, $cursor_product_id) = $this->getSyncCursor();
+        $processed = 0;
 
-        $products = [];
+        for ($batch_index = 0; $batch_index < $this->syncMaxBatches; $batch_index++) {
+            $product_list = $this->getProductDeltaBatch($cursor_date, $cursor_product_id);
+            if (!$product_list) {
+                break;
+            }
 
-        if(!$product_list){
-            $this->log->write('pushProductList: no products found (config_language_id=' . (int)$this->config->get('config_language_id') . ')');
-            return false;
-        }else{
-            foreach ($product_list as $product){
+            $products = [];
+            foreach ($product_list as $product) {
                 $products[] = [
-                    'name'   => $product['name'],
-                    'model'   => $product['model'],
-                    'price'   => $product['price'],
-                    'weight'   => $product['weight'],
-                    'quantity'=> $product['quantity'],
+                    'product_id' => (int)$product['product_id'],
+                    'name' => $product['name'] ?: $product['model'],
+                    'model' => $product['model'],
+                    'price' => (float)$product['price'],
+                    'weight' => (float)$product['weight'],
+                    'quantity' => (int)$product['quantity'],
+                    'status' => ((int)$product['status'] === 1 ? '在售' : '停售'),
+                    'date_modified' => $product['date_modified']
                 ];
             }
 
-            $username = "erp_abroad";
-            $this->load->model('user/api');
+            $payload = [
+                'products' => $products,
+                'deleted_product_ids' => [],
+                'cursor' => $cursor_date . '|' . $cursor_product_id
+            ];
 
-            $api_info = $this->model_user_api->getApiByUsername($username);
-            if (!$api_info){
-                $this->log->write('pushProductList: api user ' . $username . ' not found or disabled');
+            if ($this->sendProductDelta($payload) === null) {
+                $this->log->write('pushProductList: delta sync failed at ' . $cursor_date . '|' . $cursor_product_id);
                 return false;
             }
 
-//            $http_host = "erp.mortch.cn:7777";
-            $http_host = "mortch.sunny-eis.com";
-            $php_self = "/mortch_api_abroad.php";
-            $sync_key = $api_info['key'];
+            $last = end($product_list);
+            $cursor_date = $last['date_modified'];
+            $cursor_product_id = (int)$last['product_id'];
+            $this->saveSyncCursor($cursor_date, $cursor_product_id);
+            $processed += count($product_list);
 
-            $call = "getProductList";
-            $max_attempts = 3;
-
-            for ($attempt = 1; $attempt <= $max_attempts; $attempt++) {
-                // Rebuild the signature on every attempt so a delayed retry cannot reuse an expired timestamp.
-                $time = time();
-                $string = (string)$call . "\n";
-                $string .= $username . "\n";
-                $string .= (string)$http_host . "\n";
-                $string .= (!empty($php_self) ? rtrim(dirname($php_self), '/') . '/' : '/') . "\n";
-                $string .= md5(http_build_query($products)) . "\n";
-                $string .= $time . "\n";
-                $signature = rawurlencode(base64_encode(hash_hmac('sha1', $string, $sync_key, 1)));
-                $url = "http://".$http_host.$php_self."?call=".$call."&user_name=".$username."&time=".$time."&signature=".$signature;
-
-                $result = $this->curlRequest($url, "POST", $products);
-                if ($result !== null) {
-                    $this->markProductsSynced();
-
-                    foreach ($result as $model) {
-                        $this->editProduct($model);
-                    }
-
-                    return true;
-                }
-
-                if (!$this->retryProductSync) {
-                    $this->log->write('pushProductList: sync stopped on non-retryable API error');
-                    return false;
-                }
-
-                if ($attempt < $max_attempts) {
-                    sleep($attempt * 10);
-                }
+            if (count($product_list) < $this->syncBatchSize) {
+                break;
             }
-
-            $this->log->write('pushProductList: sync failed after ' . $max_attempts . ' attempts');
-            return false;
         }
 
+        if ($processed > 0) {
+            $this->log->write('pushProductList: synced ' . $processed . ' changed products');
+        }
 
-
+        return true;
     }
 
     public function curlRequest($url,$method,$postData=null){
