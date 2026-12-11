@@ -71,7 +71,7 @@ class Order extends \Opencart\System\Engine\Model {
 	}
 
 	public function getProducts(int $order_id): array {
-		$query = $this->db->query("SELECT model,quantity,price,total FROM `" . DB_PREFIX . "order_product` WHERE `order_id` = '" . (int)$order_id . "' ORDER BY `order_product_id` ASC");
+		$query = $this->db->query("SELECT product_id,model,quantity,price,total FROM `" . DB_PREFIX . "order_product` WHERE `order_id` = '" . (int)$order_id . "' ORDER BY `order_product_id` ASC");
 
 		return $query->rows;
 	}

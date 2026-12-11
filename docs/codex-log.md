@@ -1,6 +1,6 @@
-### 2026-12-10 15:17 +08:00 - Product sync uses product_id deltas
+### 2026-12-11 12:47 +08:00 - Include site product IDs in international order exports
 
-- Goal: Stop sending the full catalog to EIS and synchronize only changed products using the site `product_id`.
-- Decision: Store a date/product cursor in the existing setting table, send bounded `syncProductDelta` batches, and keep deletion explicit through `deleted_product_ids`. Preserve the existing API response envelope and retry classification.
-- Core files: `erp/model/cron/product.php`, `catalog/model/sync/product.php`, `tests/product_delta_sync_test.php`.
-- Verification: PHP syntax checks passed; all repository tests passed; ERP status now maps `在售` to `erp_status=1` without coercing Chinese status strings to booleans.
+- Goal: Stop EIS from matching imported international order lines by model text.
+- Decision: Export `product_id` from the international cron order model while preserving the existing model, quantity, price, and total payload.
+- Core files: `erp/model/cron/order.php`, `tests/order_product_id_payload_test.php`, `docs/codex-log.md`.
+- Verification: PHP 8.2 syntax checks and the complete international API test suite passed.
